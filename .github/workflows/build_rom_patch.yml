@@ -1,0 +1,134 @@
+name: Build ROM patch (xdelta)
+
+# Manual build of Smash Remix +EXTRA (run it from the Actions tab > "Build ROM patch (xdelta)" > Run workflow).
+#
+# This repository is public, so the finished ROM is NEVER uploaded or published. The only output is an
+# xdelta patch that you apply to your own vanilla Smash 64 (USA) ROM, e.g. with
+# https://kotcrab.github.io/xdelta-wasm/ or xdelta UI.
+#
+# One-time setup: Settings > Secrets and variables > Actions > New repository secret. Use ONE of these:
+#   A) SSB64_ROM_URL    a direct download link to your vanilla ssb64 ROM (.z64, big-endian)
+#   B) SSB64_ROM_REPO   "owner/private-repo" that contains the ROM
+#      SSB64_ROM_TOKEN  fine-grained token with read-only "Contents" access to that private repo
+#      SSB64_ROM_PATH   (optional) path of the ROM inside that repo, default "ssb.rom"
+#
+# Note: on a fork, GitHub keeps Actions switched off until you enable them on the Actions tab.
+
+on:
+  workflow_dispatch:
+    inputs:
+      single_character:
+        description: "Only add this one extra_characters folder (empty = build everything)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      ROM: smashremix/roms/ssb.rom
+      PATCH: smashremix-extra.xdelta
+
+    steps:
+      - name: Checkout (with the smashremix submodule)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xdelta3
+          python -m pip install --upgrade pipenv
+          pipenv install
+
+      - name: Get your vanilla ROM from the repository secrets
+        env:
+          ROM_URL: ${{ secrets.SSB64_ROM_URL }}
+          ROM_REPO: ${{ secrets.SSB64_ROM_REPO }}
+          ROM_TOKEN: ${{ secrets.SSB64_ROM_TOKEN }}
+          ROM_PATH: ${{ secrets.SSB64_ROM_PATH }}
+        run: |
+          set -e
+          mkdir -p smashremix/roms
+          if [ -n "$ROM_URL" ]; then
+            curl -fsSL --retry 3 -o "$ROM" "$ROM_URL"
+          elif [ -n "$ROM_REPO" ] && [ -n "$ROM_TOKEN" ]; then
+            curl -fsSL --retry 3 \
+              -H "Authorization: Bearer $ROM_TOKEN" \
+              -H "Accept: application/vnd.github.raw+json" \
+              -o "$ROM" "https://api.github.com/repos/$ROM_REPO/contents/${ROM_PATH:-ssb.rom}"
+          else
+            echo "::error::No ROM source configured. Add SSB64_ROM_URL, or SSB64_ROM_REPO + SSB64_ROM_TOKEN, as repository secrets (see the top of this workflow file)."
+            exit 1
+          fi
+
+          # Sanity checks, so a wrong download fails here and not deep inside the build.
+          magic=$(od -An -tx1 -N4 "$ROM" | tr -d ' \n')
+          if [ "$magic" != "80371240" ]; then
+            echo "::error::The downloaded file is not a .z64 (big-endian) N64 ROM. Use a .z64 ROM, and make sure the link gives the file itself and not a web page."
+            exit 1
+          fi
+          code=$(dd if="$ROM" bs=1 skip=59 count=4 2>/dev/null)
+          if [ "$code" != "NALE" ]; then
+            echo "::warning::This does not look like the USA Smash 64 ROM (game code: $code). Smash Remix needs the USA version."
+          fi
+          size=$(stat -c%s "$ROM")
+          if [ "$size" -ne 8388608 ]; then
+            echo "::warning::ROM size is $size bytes; a vanilla Smash 64 ROM is 8388608 bytes."
+          fi
+
+      - name: Build the ROM
+        env:
+          SINGLE: ${{ inputs.single_character }}
+        run: |
+          set -e
+          if [ -n "$SINGLE" ]; then
+            if ! printf '%s' "$SINGLE" | grep -Eq '^[A-Za-z0-9_-]+$' || [ ! -d "extra_characters/$SINGLE" ]; then
+              echo "::error::'$SINGLE' is not a folder inside extra_characters/."
+              exit 1
+            fi
+            pipenv run bash build.sh --single_character "$SINGLE"
+          else
+            pipenv run bash build.sh
+          fi
+          ls -l ssb64asm_extra.z64
+
+      - name: Create the xdelta patch and check that it reproduces the build
+        run: |
+          set -e
+          # -S none: no secondary compression, so every xdelta decoder (including browser/WASM ones) can apply it.
+          xdelta3 -e -9 -f -S none -s "$ROM" ssb64asm_extra.z64 "$PATCH"
+          xdelta3 -d -f -s "$ROM" "$PATCH" verify.z64
+          cmp verify.z64 ssb64asm_extra.z64
+          rm -f verify.z64
+          {
+            echo "### ROM patch built"
+            echo ""
+            echo "Download the **smashremix-extra-xdelta** artifact below, unzip it, and apply \`$PATCH\` to your own vanilla Smash 64 (USA) ROM."
+            echo ""
+            echo "- Patch size: $(stat -c%s "$PATCH") bytes"
+            echo "- Patch SHA-256: \`$(sha256sum "$PATCH" | cut -d' ' -f1)\`"
+            echo "- Verified: applying the patch to the vanilla ROM reproduces the built ROM exactly."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the patch (the patch only, never the ROM)
+        uses: actions/upload-artifact@v4
+        with:
+          name: smashremix-extra-xdelta
+          path: smashremix-extra.xdelta
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Remove ROM files from the runner
+        if: always()
+        run: rm -f smashremix/roms/*.rom smashremix/roms/*.z64 ssb64asm_extra.z64 verify.z64
